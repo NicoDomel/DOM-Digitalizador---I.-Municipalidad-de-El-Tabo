@@ -1,0 +1,1552 @@
+import sys
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
+import shutil
+import datetime
+import os
+import getpass
+import json
+import re
+import zlib
+import zipfile
+import posixpath
+import collections
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _esc_xml
+from pathlib import Path
+
+
+TRAMITES_HIERARCHY = {
+    "Certificados": [
+        "Certificado de Afectación a Utilidad Pública",
+        "Certificado de Asignación de Número",
+        "Certificado de Copropiedad Inmobiliaria",
+        "Certificado de Informaciones Previas",
+        "Certificado de Número",
+        "Certificado de Obras de Urb. Garantizadas",
+        "Certificado de Recepción Definitiva",
+        "Certificado de Vivienda social",
+        "Certificado de Zonificación",
+    ],
+    "Autorizaciones y/o aprobaciones": [
+        "Rectificación de Deslindes",
+        "Obra preliminar",
+        "Cambio de Destino",
+        "Modificación de Deslindes",
+    ],
+    "Obra Menor": [
+        "Ampliación menor o igual a 100 m²",
+        "Ampliación vivienda social",
+        "Modificación sin alterar estructura",
+        "Regularización edificación antigua",
+    ],
+    "Permisos de Edificación": [
+        "Obra nueva",
+        "Ampliación mayor a 100 M2",
+        "Alteración",
+    ],
+    "Regularización": [
+        "Regularización Ley N°20.898",
+        "Regularización Ley N°21.031",
+        "Regularización Ley N°19.583",
+    ],
+    "Subdivisión y Urbanización": [
+        "Fusión",
+        "Loteo",
+        "Loteo DFL2 con construcción simultánea",
+        "Obras de urbanización, Copropiedad inmobiliaria",
+        "Subdivisión",
+        "Subdivisión afecta a la utilidad pública",
+    ],
+    "Zonas Catástrofe": [
+        "Regularización de construcciones existentes",
+    ],
+}
+
+
+# Nomenclatura estándar del nombre de archivo.
+# Clave = nombre EXACTO del trámite tal como aparece en TRAMITES_HIERARCHY.
+# Los trámites que no estén aquí usan siglas automáticas (iniciales, máx. 4 letras).
+ABREV_MAP = {
+    # Certificados
+    "Certificado de Copropiedad Inmobiliaria": "CI",
+    "Certificado de Informaciones Previas": "CIP",
+    "Certificado de Número": "CN",
+    "Certificado de Recepción Definitiva": "RD",
+    # Autorizaciones y/o aprobaciones
+    "Obra preliminar": "OP",
+    # Obra Menor
+    "Ampliación menor o igual a 100 m²": "OM",
+    "Ampliación vivienda social": "OM",
+    "Modificación sin alterar estructura": "OM",
+    "Regularización edificación antigua": "OM",
+    # Permisos de Edificación
+    "Obra nueva": "ON",
+    "Ampliación mayor a 100 M2": "AM",
+    "Alteración": "AL",
+    # Regularización
+    "Regularización Ley N°19.583": "L19583",
+    "Regularización Ley N°20.898": "L20898",
+    "Regularización Ley N°21.031": "L21031",
+    # Subdivisión y Urbanización
+    "Fusión": "FUS",
+    "Subdivisión": "SUB",
+    # Zonas Catástrofe
+    "Regularización de construcciones existentes": "CAT",
+    # --- Nomenclaturas de la tabla que todavía no existen como trámite en el
+    # --- combo "Clasificación". Quedan listas para cuando se agreguen a
+    # --- TRAMITES_HIERARCHY (el nombre debe coincidir exactamente).
+    "Anteproyecto": "AP",
+    "Loteo 20.234": "L20234",
+    "Recepción Antena": "RA",
+    "Reparación": "RE",
+    "Reconstrucción": "RC",
+    "Modificación de Proyecto": "MP",
+}
+
+
+CATEGORIAS_ROL = {
+    "ROL": "1_ROL",
+    "MATRIZ": "2_ROL_MATRIZ",
+    "TRIBUTARIO": "3_ROL_TRIBUTARIO",
+}
+
+
+def ruta_config():
+    """Ubicación del archivo de preferencias (último usuario).
+
+    Se guarda en %APPDATA%, que es una carpeta del propio usuario y siempre se puede
+    escribir sin permisos de administrador. Junto al programa podría estar en una
+    carpeta de solo lectura (servidor, Program Files) y no se recordaría el usuario.
+    """
+    base = os.environ.get("APPDATA") or str(Path.home())
+    carpeta = Path(base) / "DigitalizadorDOM"
+    try:
+        carpeta.mkdir(parents=True, exist_ok=True)
+        return carpeta / "config_user.json"
+    except Exception:
+        return Path("config_user.json")
+
+
+CONFIG_FILE = ruta_config()
+HOJA_BITACORA = "Bitacora Digitalizacion"
+HEADERS_BITACORA = [
+    "Fecha Hora",
+    "Usuario PC",
+    "Tipo Rol",
+    "Rol",
+    "Direccion_Localidad",
+    "N Expediente",
+    "Año Exp",
+    "Categoria",
+    "Tramite",
+    "Nombre Archivo Final",
+]
+NOMBRE_PENDIENTES = ".pendientes_bitacora.json"
+
+
+# ============================================================================
+#  UNIÓN DE PDF  (sin librerías externas: solo la biblioteca estándar)
+# ============================================================================
+# Lee cada PDF, toma sus páginas y las escribe una tras otra en un PDF nuevo.
+# No decodifica ni modifica el contenido de las páginas (imágenes, fuentes,
+# etc.): solo las copia, por lo que no hay pérdida de calidad.
+#
+# Limitación: no maneja PDF cifrados / protegidos con contraseña. En ese caso
+# el programa avisa y copia los archivos originales sin unir.
+
+class PDFNoSoportado(Exception):
+    """El PDF tiene una característica que este unificador no puede manejar."""
+
+
+_ESPACIOS = b"\x00\t\n\x0c\r "
+_FIN_TOKEN = frozenset(_ESPACIOS + b"()<>[]{}/%")
+_SET_ESPACIOS = frozenset(_ESPACIOS)
+_RE_OBJ = re.compile(
+    rb"(?<![0-9])(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])"
+)
+_RE_REF = re.compile(
+    rb"[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"
+)
+_RE_STREAM = re.compile(rb"[\x00\t\n\x0c\r ]*stream(?:\r\n|\n|\r)")
+_RE_ENTERO = re.compile(rb"[+-]?\d+\Z")
+_HEREDABLES = ("Resources", "MediaBox", "CropBox", "Rotate")
+
+
+class _Nombre(str):
+    """Nombre PDF (/Algo). Se guarda tal cual venía, con sus escapes #xx."""
+
+
+class _Crudo:
+    """Valor que se copia sin interpretar (cadenas, decimales, etc.)."""
+    __slots__ = ("datos",)
+
+    def __init__(self, datos):
+        self.datos = datos
+
+
+_Ref = collections.namedtuple("_Ref", "num gen")
+
+
+class _Lector:
+    """Lector mínimo de objetos PDF (diccionarios, listas, nombres, números...)."""
+
+    def __init__(self, datos, pos=0):
+        self.d = datos
+        self.i = pos
+        self.n = len(datos)
+
+    def saltar_espacios(self):
+        d, n, i = self.d, self.n, self.i
+        while i < n:
+            c = d[i]
+            if c in _SET_ESPACIOS:
+                i += 1
+            elif c == 0x25:  # '%' comentario hasta fin de línea
+                while i < n and d[i] not in (10, 13):
+                    i += 1
+            else:
+                break
+        self.i = i
+
+    def leer(self):
+        self.saltar_espacios()
+        if self.i >= self.n:
+            raise ValueError("fin de datos inesperado")
+        c = self.d[self.i]
+        if c == 0x3C:  # '<'
+            if self.d[self.i + 1:self.i + 2] == b"<":
+                return self._diccionario()
+            return self._hexadecimal()
+        if c == 0x5B:  # '['
+            return self._lista()
+        if c == 0x2F:  # '/'
+            return self._nombre()
+        if c == 0x28:  # '('
+            return self._cadena()
+        if c in (0x29, 0x3E, 0x5D, 0x7B, 0x7D):  # ) > ] { }
+            raise ValueError("símbolo inesperado")
+        return self._palabra()
+
+    def _diccionario(self):
+        self.i += 2
+        res = {}
+        while True:
+            self.saltar_espacios()
+            if self.i >= self.n:
+                raise ValueError("diccionario sin cerrar")
+            if self.d.startswith(b">>", self.i):
+                self.i += 2
+                return res
+            clave = self.leer()
+            if not isinstance(clave, _Nombre):
+                raise ValueError("clave de diccionario inválida")
+            res[str(clave)] = self.leer()
+
+    def _lista(self):
+        self.i += 1
+        res = []
+        while True:
+            self.saltar_espacios()
+            if self.i >= self.n:
+                raise ValueError("lista sin cerrar")
+            if self.d[self.i] == 0x5D:
+                self.i += 1
+                return res
+            res.append(self.leer())
+
+    def _nombre(self):
+        d, n = self.d, self.n
+        j = self.i + 1
+        while j < n and d[j] not in _FIN_TOKEN:
+            j += 1
+        texto = d[self.i + 1:j].decode("latin-1")
+        self.i = j
+        return _Nombre(texto)
+
+    def _cadena(self):
+        d, n = self.d, self.n
+        j = self.i + 1
+        nivel = 1
+        while j < n:
+            c = d[j]
+            if c == 0x5C:      # barra invertida: salta el carácter siguiente
+                j += 2
+                continue
+            if c == 0x28:
+                nivel += 1
+            elif c == 0x29:
+                nivel -= 1
+                if nivel == 0:
+                    break
+            j += 1
+        else:
+            raise ValueError("cadena sin cerrar")
+        crudo = d[self.i:j + 1]
+        self.i = j + 1
+        return _Crudo(crudo)
+
+    def _hexadecimal(self):
+        j = self.d.find(b">", self.i)
+        if j < 0:
+            raise ValueError("cadena hexadecimal sin cerrar")
+        crudo = self.d[self.i:j + 1]
+        self.i = j + 1
+        return _Crudo(crudo)
+
+    def _palabra(self):
+        d, n = self.d, self.n
+        j = self.i
+        while j < n and d[j] not in _FIN_TOKEN:
+            j += 1
+        if j == self.i:
+            raise ValueError("token vacío")
+        tok = d[self.i:j]
+        self.i = j
+        if tok == b"true":
+            return True
+        if tok == b"false":
+            return False
+        if tok == b"null":
+            return None
+        if _RE_ENTERO.match(tok):
+            valor = int(tok)
+            if tok.isdigit():
+                m = _RE_REF.match(d, j)
+                if m:
+                    self.i = m.end()
+                    return _Ref(valor, int(m.group(1)))
+            return valor
+        return _Crudo(tok)   # decimales y palabras clave: se copian tal cual
+
+
+def _serializar(v):
+    if v is None:
+        return b"null"
+    if v is True:
+        return b"true"
+    if v is False:
+        return b"false"
+    if isinstance(v, _Ref):
+        return b"%d %d R" % (v.num, v.gen)
+    if isinstance(v, int):
+        return b"%d" % v
+    if isinstance(v, _Nombre):
+        return b"/" + v.encode("latin-1")
+    if isinstance(v, _Crudo):
+        return v.datos
+    if isinstance(v, dict):
+        partes = [b"<<"]
+        for k, x in v.items():
+            partes.append(b"/" + k.encode("latin-1") + b" " + _serializar(x))
+        partes.append(b">>")
+        return b" ".join(partes)
+    if isinstance(v, list):
+        return b"[" + b" ".join(_serializar(x) for x in v) + b"]"
+    raise ValueError("valor PDF no reconocido")
+
+
+def _leer_stream(d, pos, dic):
+    """Si tras el diccionario viene un 'stream', devuelve ((ini, fin), pos_siguiente)."""
+    m = _RE_STREAM.match(d, pos)
+    if not m:
+        return None
+    ini = m.end()
+    largo = dic.get("Length")
+    if isinstance(largo, int) and largo >= 0 and ini + largo <= len(d):
+        if d[ini + largo:ini + largo + 32].lstrip(_ESPACIOS).startswith(b"endstream"):
+            fin = ini + largo
+            return (ini, fin), d.index(b"endstream", fin) + 9
+    # /Length ausente, indirecto o incorrecto: buscar 'endstream'
+    idx = d.find(b"endstream", ini)
+    if idx < 0:
+        raise ValueError("stream sin fin")
+    fin = idx
+    if d[fin - 2:fin] == b"\r\n":
+        fin -= 2
+    elif d[fin - 1:fin] in (b"\n", b"\r"):
+        fin -= 1
+    return (ini, fin), idx + 9
+
+
+class _PDFOrigen:
+    """Un PDF de entrada, leído recorriendo sus objetos de principio a fin."""
+
+    def __init__(self, datos):
+        self.d = datos
+        self.objs = {}        # n° de objeto -> (valor, (ini, fin) del stream | None)
+        self.raiz = None      # referencia al catálogo (del trailer)
+        self.catalogo = None  # último objeto /Type /Catalog (plan B)
+        self.cifrado = False
+        self._escanear()
+
+    def _escanear(self):
+        d = self.d
+        pos = 0
+        while True:
+            m = _RE_OBJ.search(d, pos)
+            if not m:
+                break
+            num = int(m.group(1))
+            lector = _Lector(d, m.end())
+            try:
+                valor = lector.leer()
+                rango = None
+                if isinstance(valor, dict):
+                    st = _leer_stream(d, lector.i, valor)
+                    if st is not None:
+                        rango, lector.i = st
+            except (ValueError, IndexError):
+                pos = m.end()      # objeto ilegible: se omite y se sigue
+                continue
+            pos = lector.i
+            self.objs[num] = (valor, rango)
+            if isinstance(valor, dict):
+                tipo = valor.get("Type")
+                if tipo == "ObjStm":
+                    self._expandir_objstm(valor, rango)
+                elif tipo == "XRef":
+                    self._leer_trailer(valor)
+                elif tipo == "Catalog":
+                    self.catalogo = _Ref(num, 0)
+        for m in re.finditer(rb"trailer", d):
+            try:
+                t = _Lector(d, m.end()).leer()
+            except (ValueError, IndexError):
+                continue
+            if isinstance(t, dict):
+                self._leer_trailer(t)
+
+    def _leer_trailer(self, t):
+        if "Encrypt" in t:
+            self.cifrado = True
+        if "Root" in t:
+            self.raiz = t["Root"]
+
+    def _expandir_objstm(self, dic, rango):
+        """Saca los objetos guardados dentro de un 'object stream' (PDF 1.5+)."""
+        if rango is None:
+            return
+        filtro = dic.get("Filter")
+        if filtro is None:
+            filtros = []
+        elif isinstance(filtro, list):
+            filtros = [str(x) for x in filtro]
+        else:
+            filtros = [str(filtro)]
+        if dic.get("DecodeParms") is not None or filtros not in ([], ["FlateDecode"], ["Fl"]):
+            raise PDFNoSoportado("usa una compresión interna no soportada")
+        datos = self.d[rango[0]:rango[1]]
+        if filtros:
+            try:
+                datos = zlib.decompressobj().decompress(datos)
+            except zlib.error:
+                raise PDFNoSoportado("tiene datos internos dañados")
+        cantidad, primero = dic.get("N"), dic.get("First")
+        if not isinstance(cantidad, int) or not isinstance(primero, int):
+            raise PDFNoSoportado("tiene un formato interno no soportado")
+        cab = datos[:primero].split()
+        pares = [(int(cab[2 * k]), int(cab[2 * k + 1])) for k in range(cantidad)]
+        for k, (num, desde) in enumerate(pares):
+            ini = primero + desde
+            fin = primero + pares[k + 1][1] if k + 1 < cantidad else len(datos)
+            try:
+                self.objs[num] = (_Lector(datos[ini:fin]).leer(), None)
+            except (ValueError, IndexError):
+                continue
+
+    def resolver(self, v):
+        saltos = 0
+        while isinstance(v, _Ref) and saltos < 20:
+            obj = self.objs.get(v.num)
+            v = obj[0] if obj else None
+            saltos += 1
+        return v
+
+    def paginas(self):
+        """Lista de (n° objeto, diccionario, atributos heredados) en orden de lectura."""
+        if self.cifrado:
+            raise PDFNoSoportado("está cifrado o protegido con contraseña")
+        raiz = self.resolver(self.raiz if self.raiz is not None else self.catalogo)
+        if not isinstance(raiz, dict):
+            raise PDFNoSoportado("no se encontró el índice de páginas")
+        resultado = []
+        vistos = set()
+        pila = [(raiz.get("Pages"), {})]
+        while pila:
+            ref, heredado = pila.pop()
+            if not isinstance(ref, _Ref) or ref.num in vistos:
+                continue
+            vistos.add(ref.num)
+            nodo = self.resolver(ref)
+            if not isinstance(nodo, dict):
+                continue
+            hereda = dict(heredado)
+            for k in _HEREDABLES:
+                if k in nodo:
+                    hereda[k] = nodo[k]
+            hijos = self.resolver(nodo.get("Kids"))
+            if isinstance(hijos, list) and nodo.get("Type") != "Page":
+                for h in reversed(hijos):
+                    pila.append((h, hereda))
+            else:
+                resultado.append((ref.num, nodo, hereda))
+        if not resultado:
+            raise PDFNoSoportado("no se encontraron páginas")
+        return resultado
+
+
+class _Salida:
+    """PDF de salida: se escribe directamente a disco, objeto por objeto."""
+
+    def __init__(self, ruta):
+        self.f = open(ruta, "wb")
+        self.f.write(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+        self.offsets = {}
+        self.sig = 3          # 1 = catálogo, 2 = árbol de páginas (se escriben al final)
+        self.mapa = {}        # (n° de origen, n° objeto) -> n° objeto nuevo
+        self.hojas = []
+
+    def _escribir(self, num, cuerpo):
+        self.offsets[num] = self.f.tell()
+        self.f.write(b"%d 0 obj\n" % num + cuerpo + b"\nendobj\n")
+
+    def _asignar(self, sid, num, pendientes):
+        clave = (sid, num)
+        nuevo = self.mapa.get(clave)
+        if nuevo is None:
+            nuevo = self.sig
+            self.sig += 1
+            self.mapa[clave] = nuevo
+            pendientes.append(num)
+        return nuevo
+
+    def _remapear(self, v, sid, pendientes):
+        if isinstance(v, _Ref):
+            return _Ref(self._asignar(sid, v.num, pendientes), 0)
+        if isinstance(v, dict):
+            return {k: self._remapear(x, sid, pendientes) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self._remapear(x, sid, pendientes) for x in v]
+        return v
+
+    def agregar(self, sid, origen):
+        pendientes = []
+        reemplazos = {}
+        for num, dic, hereda in origen.paginas():
+            self.hojas.append(self._asignar(sid, num, pendientes))
+            d = {k: v for k, v in dic.items() if k != "Parent"}
+            d.update(hereda)       # la página lleva sus propios Resources/MediaBox/etc.
+            reemplazos[num] = d
+        while pendientes:
+            num = pendientes.pop()
+            nuevo = self.mapa[(sid, num)]
+            if num in reemplazos:
+                valor = self._remapear(reemplazos[num], sid, pendientes)
+                valor["Parent"] = _Ref(2, 0)
+                self._escribir(nuevo, _serializar(valor))
+                continue
+            objeto = origen.objs.get(num)
+            if objeto is None:
+                self._escribir(nuevo, b"null")   # referencia a objeto inexistente
+                continue
+            valor, rango = objeto
+            if isinstance(valor, dict):
+                valor = dict(valor)
+                if valor.get("Type") == "Page":
+                    valor.pop("Parent", None)    # evita arrastrar el índice antiguo
+                if rango is not None:
+                    valor.pop("Length", None)
+            valor = self._remapear(valor, sid, pendientes)
+            if rango is not None:
+                datos = origen.d[rango[0]:rango[1]]
+                valor["Length"] = len(datos)
+                self._escribir(nuevo, _serializar(valor) + b"\nstream\n" + datos + b"\nendstream")
+            else:
+                self._escribir(nuevo, _serializar(valor))
+
+    def cerrar(self):
+        kids = b" ".join(b"%d 0 R" % n for n in self.hojas)
+        self._escribir(2, b"<< /Type /Pages /Kids [" + kids + b"] /Count %d >>" % len(self.hojas))
+        self._escribir(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+        inicio_xref = self.f.tell()
+        total = self.sig
+        lineas = [b"xref\n0 %d\n" % total, b"0000000000 65535 f \n"]
+        for n in range(1, total):
+            lineas.append(b"%010d 00000 n \n" % self.offsets[n])
+        self.f.write(b"".join(lineas))
+        self.f.write(
+            b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (total, inicio_xref)
+        )
+        self.f.close()
+
+    def abortar(self):
+        try:
+            self.f.close()
+        except OSError:
+            pass
+
+
+def unir_pdfs(rutas, destino):
+    """Une los PDF de 'rutas' (en ese orden) en 'destino'. Devuelve el total de páginas.
+
+    Si algo falla borra el archivo incompleto y lanza PDFNoSoportado u OSError.
+    """
+    salida = _Salida(destino)
+    try:
+        for k, ruta in enumerate(rutas):
+            nombre = Path(ruta).name
+            try:
+                origen = _PDFOrigen(Path(ruta).read_bytes())
+                salida.agregar(k, origen)
+            except PDFNoSoportado as e:
+                raise PDFNoSoportado(f"{nombre}: {e}") from None
+            except OSError:
+                raise
+            except Exception as e:
+                raise PDFNoSoportado(f"{nombre}: no se pudo leer su estructura ({e})") from None
+            del origen
+        total = len(salida.hojas)
+        salida.cerrar()
+        return total
+    except BaseException:
+        salida.abortar()
+        try:
+            Path(destino).unlink()
+        except OSError:
+            pass
+        raise
+
+
+# ============================================================================
+#  EXCEL (.xlsx) SIN LIBRERÍAS EXTERNAS
+# ============================================================================
+# Un .xlsx es un ZIP con archivos XML. Para agregar una fila se abre ese ZIP, se
+# inserta la fila nueva en el XML de la hoja y se vuelve a guardar; el resto del
+# libro (formatos, otras hojas, filas escritas a mano) queda exactamente igual.
+
+_NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_RE_CARACTER_ILEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_ANCHOS_COLUMNAS = [19, 16, 11, 12, 34, 13, 9, 30, 42, 50]
+
+
+def _col_letra(n):
+    s = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _col_num(letras):
+    n = 0
+    for ch in letras.upper():
+        n = n * 26 + ord(ch) - 64
+    return n
+
+
+def _celda_xml(p, ref, valor, estilo=None):
+    s = f' s="{estilo}"' if estilo else ""
+    if valor is None or valor == "":
+        return f'<{p}c r="{ref}"{s}/>' if estilo else ""
+    texto = _RE_CARACTER_ILEGAL.sub("", str(valor))
+    preservar = ' xml:space="preserve"' if (texto != texto.strip() or "\n" in texto) else ""
+    return (
+        f'<{p}c r="{ref}"{s} t="inlineStr"><{p}is><{p}t{preservar}>'
+        f"{_esc_xml(texto)}</{p}t></{p}is></{p}c>"
+    )
+
+
+def _crear_xlsx_base(ruta, encabezados, hoja):
+    """Crea un libro nuevo con una hoja que solo tiene la fila de encabezados."""
+    n = len(encabezados)
+    anchos = (_ANCHOS_COLUMNAS + [20] * n)[:n]
+    cols = "".join(
+        f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>' for i, w in enumerate(anchos, 1)
+    )
+    fila1 = "".join(_celda_xml("", f"{_col_letra(i)}1", h, "1") for i, h in enumerate(encabezados, 1))
+    hoja_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<dimension ref="A1:{_col_letra(n)}1"/>'
+        '<sheetViews><sheetView workbookViewId="0">'
+        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+        '</sheetView></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="15"/>'
+        f"<cols>{cols}</cols>"
+        f'<sheetData><row r="1">{fila1}</row></sheetData>'
+        "</worksheet>"
+    )
+    cabecera = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    partes = {
+        "[Content_Types].xml": cabecera
+        + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        "</Types>",
+        "_rels/.rels": cabecera
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>",
+        "xl/workbook.xml": cabecera
+        + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        f'xmlns:r="{rel}"><sheets>'
+        f'<sheet name="{_esc_xml(hoja, {chr(34): "&quot;"})}" sheetId="1" r:id="rId1"/>'
+        "</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": cabecera
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{rel}/styles" Target="styles.xml"/>'
+        "</Relationships>",
+        "xl/styles.xml": cabecera
+        + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        "</styleSheet>",
+        "xl/worksheets/sheet1.xml": hoja_xml,
+    }
+    with zipfile.ZipFile(ruta, "w", zipfile.ZIP_DEFLATED) as z:
+        for nombre, contenido in partes.items():
+            z.writestr(nombre, contenido.encode("utf-8"))
+
+
+def _ruta_hoja(zin, preferida):
+    """Ruta interna (dentro del ZIP) del XML de la hoja a usar."""
+    libro = ET.fromstring(zin.read("xl/workbook.xml"))
+    hojas = [(h.get("name"), h.get("{%s}id" % _NS_REL)) for h in libro.iterfind(".//{*}sheet")]
+    if not hojas:
+        raise ValueError("el libro no tiene hojas")
+    rid = next((r for nombre, r in hojas if nombre == preferida), hojas[0][1])
+    rels = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+    destino = next((r.get("Target") for r in rels.iterfind(".//{*}Relationship") if r.get("Id") == rid), None)
+    if not destino:
+        raise ValueError("no se encontró la hoja dentro del libro")
+    if destino.startswith("/"):
+        return destino.lstrip("/")
+    return posixpath.normpath(posixpath.join("xl", destino))
+
+
+def _celda_con_valor(c):
+    if c.find("{*}f") is not None:
+        return True
+    v = c.find("{*}v")
+    if v is not None and (v.text or "").strip():
+        return True
+    texto = c.find("{*}is")
+    return texto is not None and bool("".join(texto.itertext()).strip())
+
+
+def _ultima_fila_con_datos(xml_bytes):
+    """N° de la última fila que tiene algún valor (0 si la hoja está vacía).
+
+    Se ignoran las filas vacías que solo tienen formato (bordes, colores): así la
+    fila nueva queda justo debajo de los datos reales, incluidos los escritos a mano.
+    """
+    raiz = ET.fromstring(xml_bytes)
+    ultima = 0
+    siguiente = 1
+    for fila in raiz.iterfind(".//{*}row"):
+        r = fila.get("r")
+        num = int(r) if r else siguiente
+        siguiente = num + 1
+        if any(_celda_con_valor(c) for c in fila.iterfind("{*}c")):
+            ultima = max(ultima, num)
+    return ultima
+
+
+def _poner_fila(xml, num, valores):
+    """Escribe 'valores' como fila N° 'num' dentro del XML de la hoja (como texto)."""
+    m = re.search(r"<((?:\w+:)?)sheetData\b", xml)
+    if not m:
+        raise ValueError("la hoja no tiene datos (sheetData)")
+    p = m.group(1)
+    fila_re = re.compile(r'<%srow\b[^>]*?\br="(\d+)"[^>]*?(?:/>|>.*?</%srow>)' % (p, p), re.S)
+
+    existente = None
+    pos_siguiente = None
+    for fm in fila_re.finditer(xml):
+        n = int(fm.group(1))
+        if n == num:
+            existente = fm
+            break
+        if n > num:
+            pos_siguiente = fm.start()
+            break
+
+    atributos = f' r="{num}"'
+    estilos = {}
+    sobrantes = []
+    if existente:
+        # La fila ya existía vacía pero con formato: se conserva ese formato.
+        txt = existente.group(0)
+        mo = re.match(r"<%srow\b([^>]*?)/?>" % p, txt)
+        atributos = re.sub(r'\s+spans="[^"]*"', "", mo.group(1))
+        celda_re = re.compile(r"<%sc\b[^>]*?(?:/>|>.*?</%sc>)" % (p, p), re.S)
+        for cm in celda_re.finditer(txt):
+            apertura = re.match(r"<%sc\b([^>]*?)/?>" % p, cm.group(0)).group(1)
+            rr = re.search(r'\br="([A-Z]+)\d+"', apertura)
+            ss = re.search(r'\bs="(\d+)"', apertura)
+            if not rr:
+                continue
+            col = _col_num(rr.group(1))
+            if ss:
+                estilos[_col_letra(col)] = ss.group(1)
+            if col > len(valores):
+                sobrantes.append(cm.group(0))
+
+    celdas = [
+        _celda_xml(p, f"{_col_letra(i)}{num}", v, estilos.get(_col_letra(i)))
+        for i, v in enumerate(valores, start=1)
+    ]
+    nueva = f"<{p}row{atributos}>" + "".join(celdas) + "".join(sobrantes) + f"</{p}row>"
+
+    if existente:
+        return xml[:existente.start()] + nueva + xml[existente.end():]
+    if pos_siguiente is not None:
+        return xml[:pos_siguiente] + nueva + xml[pos_siguiente:]
+    vacio = re.search(r"<%ssheetData\s*/>" % p, xml)
+    if vacio:
+        return xml[:vacio.start()] + f"<{p}sheetData>{nueva}</{p}sheetData>" + xml[vacio.end():]
+    cierre = re.search(r"</%ssheetData>" % p, xml)
+    if not cierre:
+        raise ValueError("la hoja tiene un formato inesperado")
+    return xml[:cierre.start()] + nueva + xml[cierre.start():]
+
+
+def _actualizar_dimension(xml, ultima_fila, n_cols):
+    m = re.search(r'<(?:\w+:)?dimension\b[^>]*?\bref="([^"]+)"', xml)
+    if not m:
+        return xml
+    partes = m.group(1).split(":")
+    mf = re.match(r"([A-Za-z]+)(\d+)$", partes[-1])
+    if not mf:
+        return xml
+    col_fin = max(_col_num(mf.group(1)), n_cols)
+    fila_fin = max(int(mf.group(2)), ultima_fila)
+    nuevo = f"{partes[0]}:{_col_letra(col_fin)}{fila_fin}"
+    return xml[:m.start(1)] + nuevo + xml[m.end(1):]
+
+
+def agregar_fila_xlsx(ruta, valores, encabezados, hoja):
+    """Agrega 'valores' como fila nueva, justo debajo de la última fila con datos.
+
+    - Si el archivo no existe lo crea (con los encabezados).
+    - Usa la hoja llamada 'hoja' (o la primera si no existe), sin depender de cuál
+      quedó activa al guardar.
+    - Guarda en un archivo temporal y lo reemplaza al final: si el Excel está
+      abierto, falla con PermissionError sin dañar el original.
+    """
+    ruta = Path(ruta)
+    if not ruta.exists():
+        _crear_xlsx_base(ruta, encabezados, hoja)
+    tmp = ruta.with_name(ruta.name + ".tmp")
+    try:
+        with zipfile.ZipFile(ruta) as zin:
+            ruta_hoja = _ruta_hoja(zin, hoja)
+            bruto = zin.read(ruta_hoja)
+            xml = bruto.decode("utf-8-sig")
+            ultima = _ultima_fila_con_datos(bruto)
+            if ultima == 0:
+                xml = _poner_fila(xml, 1, encabezados)
+                ultima = 1
+            destino = ultima + 1
+            xml = _poner_fila(xml, destino, valores)
+            xml = _actualizar_dimension(xml, destino, max(len(valores), len(encabezados)))
+            xml_bytes = xml.encode("utf-8")
+            ET.fromstring(xml_bytes)      # comprobación: sigue siendo XML válido
+            with zipfile.ZipFile(tmp, "w") as zout:
+                for item in zin.infolist():
+                    datos = zin.read(item.filename)
+                    if item.filename == ruta_hoja:
+                        datos = xml_bytes
+                    zout.writestr(item, datos)
+        os.replace(tmp, ruta)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+# ============================================================================
+#  COLA DE PENDIENTES (para cuando el Excel está abierto por otra persona)
+# ============================================================================
+# Si al registrar un expediente el Excel está abierto (o bloqueado), la fila no
+# se pierde: queda guardada en un archivo .json junto al Excel y se reintenta
+# automáticamente la próxima vez (al emitir otro expediente o al indicar la
+# carpeta raíz), hasta que logre escribirse.
+
+def _ruta_pendientes(base_path):
+    return Path(base_path) / NOMBRE_PENDIENTES
+
+
+def _cargar_pendientes(base_path):
+    p = _ruta_pendientes(base_path)
+    if p.exists():
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+            return datos if isinstance(datos, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _guardar_pendientes(base_path, lista):
+    p = _ruta_pendientes(base_path)
+    try:
+        if lista:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(lista, f, ensure_ascii=False, indent=2)
+        elif p.exists():
+            p.unlink()
+    except Exception as e:
+        print(f"No se pudo guardar la cola de pendientes del Excel: {e}")
+
+
+def registrar_en_bitacora(base_path, fila_nueva=None):
+    """Intenta volcar al Excel maestro todas las filas pendientes (si las hay) más
+    'fila_nueva' (si se indica), en orden. Lo que no se logre escribir (porque el
+    Excel está abierto) queda guardado para reintentarlo después.
+
+    Devuelve (ok, pendientes_restantes): ok es True si 'fila_nueva' (cuando se
+    pasó) quedó efectivamente escrita en el Excel.
+    """
+    excel_path = Path(base_path) / "MAESTRO_DIGITALIZACION_DOM.xlsx"
+    cola = _cargar_pendientes(base_path)
+    if fila_nueva is not None:
+        cola.append(fila_nueva)
+    indice_nueva = len(cola) - 1 if fila_nueva is not None else None
+
+    restantes = []
+    indices_fallidos = set()
+    for i, fila in enumerate(cola):
+        try:
+            agregar_fila_xlsx(excel_path, fila, HEADERS_BITACORA, HOJA_BITACORA)
+        except Exception:
+            restantes.append(fila)
+            indices_fallidos.add(i)
+
+    _guardar_pendientes(base_path, restantes)
+    fila_nueva_ok = indice_nueva is None or indice_nueva not in indices_fallidos
+    return fila_nueva_ok, len(restantes)
+
+
+# ============================================================================
+#  LECTURA DEL EXCEL MAESTRO (solo lectura, sin librerías externas)
+# ============================================================================
+
+def leer_columna_xlsx(ruta, hoja, col=10):
+    """Devuelve los textos de la columna 'col' (1 = A, 10 = J) de la hoja, sin el encabezado."""
+    with zipfile.ZipFile(ruta) as z:
+        ruta_hoja = _ruta_hoja(z, hoja)
+
+        compartidas = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            raiz_s = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in raiz_s.iterfind("{*}si"):
+                compartidas.append("".join(t.text or "" for t in si.iterfind(".//{*}t")))
+
+        raiz = ET.fromstring(z.read(ruta_hoja))
+
+    valores = []
+    for fila in raiz.iterfind(".//{*}row"):
+        for c in fila.iterfind("{*}c"):
+            letras = re.match(r"[A-Za-z]+", c.get("r", ""))
+            if not letras or _col_num(letras.group()) != col:
+                continue
+            tipo = c.get("t")
+            v = c.find("{*}v")
+            if tipo == "s":
+                try:
+                    texto = compartidas[int(v.text)]
+                except (TypeError, ValueError, IndexError):
+                    texto = ""
+            elif tipo == "inlineStr":
+                texto = "".join(t.text or "" for t in c.iterfind(".//{*}t"))
+            else:
+                texto = (v.text or "") if v is not None else ""
+            texto = texto.strip()
+            if texto:
+                valores.append(texto)
+
+    if valores and valores[0].lower() == "nombre archivo final":
+        valores = valores[1:]
+    return valores
+
+
+# ============================================================================
+#  INTERFAZ
+# ============================================================================
+
+COLOR_FONDO = "#EBEBEB"
+COLOR_LATERAL = "#DEDEDE"
+COLOR_TARJETA = "#FFFFFF"
+COLOR_TITULO = "#17375E"
+COLOR_AZUL = "#3B8ED0"
+COLOR_AZUL_HOVER = "#36719F"
+COLOR_VERDE = "#2FA84F"
+COLOR_VERDE_HOVER = "#238A3D"
+COLOR_ROJO = "#E53E3E"
+COLOR_TEXTO = "#111111"
+
+PLACEHOLDER_CAT = "Seleccionar Categoría"
+PLACEHOLDER_TRA = "Seleccionar Trámite"
+
+
+def cargar_logo(ancho=150):
+    """Devuelve el logo incrustado como CTkImage, o None si falla."""
+    try:
+        import base64
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(base64.b64decode("".join(LOGO_B64)))).convert("RGBA")
+        alto = max(1, int(img.height * ancho / img.width))
+        return ctk.CTkImage(light_image=img, dark_image=img, size=(ancho, alto))
+    except Exception:
+        return None
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("DOM DIGITALIZADOR - Plataforma Integral de Digitalización")
+        self.root.geometry("1200x820")
+        self.root.minsize(1000, 760)
+        self.root.configure(fg_color=COLOR_FONDO)
+
+        self.base_archive_path = None
+        self.doc_paths = []
+        self.plano_paths = []
+        self.rol_tipo_var = tk.StringVar(value="ROL")
+
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+
+        self._crear_lateral()
+        self._crear_principal()
+
+    # ------------------------------------------------------------------ UI
+    def _tarjeta(self, parent):
+        return ctk.CTkFrame(parent, fg_color=COLOR_TARJETA, corner_radius=8)
+
+    def _titulo_tarjeta(self, parent, texto):
+        return ctk.CTkLabel(
+            parent, text=texto, font=("Segoe UI", 14, "bold"), text_color=COLOR_TEXTO
+        )
+
+    def _crear_lateral(self):
+        lateral = ctk.CTkFrame(self.root, width=230, corner_radius=0, fg_color=COLOR_LATERAL)
+        lateral.grid(row=0, column=0, sticky="nsew")
+        lateral.pack_propagate(False)
+
+        self.logo_img = cargar_logo(100)
+        if self.logo_img is not None:
+            ctk.CTkLabel(lateral, image=self.logo_img, text="").pack(pady=(40, 10))
+        else:
+            ctk.CTkFrame(lateral, height=40, fg_color="transparent").pack()
+
+        ctk.CTkLabel(
+            lateral,
+            text="DOM DIGITALIZADOR",
+            font=("Segoe UI", 18, "bold"),
+            text_color=COLOR_TEXTO,
+        ).pack(pady=(10, 30))
+
+    def _crear_principal(self):
+        main = ctk.CTkFrame(self.root, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nsew", padx=20, pady=20)
+
+        ctk.CTkLabel(
+            main,
+            text="Módulo de Digitalización de Expedientes",
+            font=("Segoe UI", 22, "bold"),
+            text_color=COLOR_TITULO,
+        ).pack(anchor="w", pady=(0, 20))
+
+        # ---- 1. Servidor y Usuario
+        c1 = self._tarjeta(main)
+        c1.pack(fill="x", pady=(0, 14))
+        self._titulo_tarjeta(c1, "1. Servidor y Usuario").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(14, 10)
+        )
+        ctk.CTkButton(
+            c1,
+            text="Seleccionar Carpeta Raíz",
+            height=30,
+            fg_color=COLOR_AZUL,
+            hover_color=COLOR_AZUL_HOVER,
+            command=self.select_base_folder,
+        ).grid(row=1, column=0, sticky="w", padx=(16, 14), pady=(0, 10))
+        self.base_path_label = ctk.CTkLabel(c1, text="Sin asignar", text_color=COLOR_ROJO)
+        self.base_path_label.grid(row=1, column=1, sticky="w", pady=(0, 10))
+
+        ctk.CTkLabel(c1, text="Usuario Responsable:", text_color=COLOR_TEXTO).grid(
+            row=2, column=0, sticky="w", padx=16, pady=(0, 14)
+        )
+        self.user_entry = ctk.CTkEntry(c1, width=200, height=30, fg_color="white", text_color=COLOR_TEXTO)
+        self.user_entry.grid(row=2, column=1, sticky="w", pady=(0, 14))
+        self.user_entry.insert(0, self.load_last_user())
+
+        # ---- 2 y 3 en una misma fila
+        fila = ctk.CTkFrame(main, fg_color="transparent")
+        fila.pack(fill="x", pady=(0, 14))
+        fila.grid_columnconfigure(0, weight=3, uniform="col")
+        fila.grid_columnconfigure(1, weight=2, uniform="col")
+
+        # ---- 2. Identificación Territorial
+        c2 = self._tarjeta(fila)
+        c2.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        self._titulo_tarjeta(c2, "2. Identificación Territorial").pack(anchor="w", padx=16, pady=(14, 10))
+
+        radios = ctk.CTkFrame(c2, fg_color="transparent")
+        radios.pack(anchor="w", padx=16, pady=(0, 10))
+        for k in CATEGORIAS_ROL.keys():
+            ctk.CTkRadioButton(
+                radios,
+                text=k,
+                variable=self.rol_tipo_var,
+                value=k,
+                text_color=COLOR_TEXTO,
+                fg_color=COLOR_AZUL,
+                hover_color=COLOR_AZUL_HOVER,
+            ).pack(side="left", padx=(0, 28))
+
+        self.rol_entry = ctk.CTkEntry(
+            c2, height=32, placeholder_text="N° de ROL (Ej: 123-45)", fg_color="white", text_color=COLOR_TEXTO
+        )
+        self.rol_entry.pack(fill="x", padx=16, pady=(0, 10))
+        self.direccion_entry = ctk.CTkEntry(
+            c2, height=32, placeholder_text="Dirección o Localidad", fg_color="white", text_color=COLOR_TEXTO
+        )
+        self.direccion_entry.pack(fill="x", padx=16, pady=(0, 16))
+
+        # ---- 3. Clasificación del Trámite
+        c3 = self._tarjeta(fila)
+        c3.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        self._titulo_tarjeta(c3, "3. Clasificación del Trámite").pack(anchor="w", padx=16, pady=(14, 10))
+
+        exp_fila = ctk.CTkFrame(c3, fg_color="transparent")
+        exp_fila.pack(anchor="w", padx=16, pady=(0, 10))
+        self.exp_num_entry = ctk.CTkEntry(
+            exp_fila, width=120, height=30, placeholder_text="N° Expediente", fg_color="white", text_color=COLOR_TEXTO
+        )
+        self.exp_num_entry.pack(side="left", padx=(0, 10))
+        self.exp_ano_entry = ctk.CTkEntry(
+            exp_fila, width=80, height=30, placeholder_text="Año", fg_color="white", text_color=COLOR_TEXTO
+        )
+        self.exp_ano_entry.pack(side="left", padx=(0, 10))
+        self.ayuda_button = ctk.CTkButton(
+            exp_fila,
+            text="?",
+            width=30,
+            height=30,
+            corner_radius=15,
+            font=("Segoe UI", 14, "bold"),
+            fg_color=COLOR_AZUL,
+            hover_color=COLOR_AZUL_HOVER,
+            command=self.mostrar_lista_archivos,
+        )
+        self.ayuda_button.pack(side="left")
+
+        estilo_combo = dict(
+            height=32,
+            state="readonly",
+            fg_color=COLOR_AZUL,
+            border_color=COLOR_AZUL,
+            button_color=COLOR_AZUL_HOVER,
+            button_hover_color=COLOR_AZUL_HOVER,
+            text_color="white",
+            dropdown_fg_color="white",
+            dropdown_text_color=COLOR_TEXTO,
+            dropdown_hover_color="#D6E8F7",
+        )
+        self.cat_combo = ctk.CTkComboBox(
+            c3, values=list(TRAMITES_HIERARCHY.keys()), command=self.update_tramite_options, **estilo_combo
+        )
+        self.cat_combo.set(PLACEHOLDER_CAT)
+        self.cat_combo.pack(fill="x", padx=16, pady=(0, 10))
+
+        self.tra_combo = ctk.CTkComboBox(c3, values=[], **estilo_combo)
+        self.tra_combo.set(PLACEHOLDER_TRA)
+        self.tra_combo.pack(fill="x", padx=16, pady=(0, 16))
+
+        # Todo el campo celeste (texto, fondo y flecha) funciona como botón que abre la lista.
+        self._hacer_combo_clicable(self.cat_combo)
+        self._hacer_combo_clicable(self.tra_combo)
+
+        # ---- 4. Carga de Documentos
+        c4 = self._tarjeta(main)
+        c4.pack(fill="x", pady=(0, 14))
+        self._titulo_tarjeta(c4, "4. Carga de Documentos").pack(anchor="w", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            c4,
+            text="💡 Tip: Mantén presionada la tecla 'Ctrl' o 'Shift' para seleccionar varios PDFs a la vez.",
+            font=("Segoe UI", 10, "italic"),
+            text_color="#666666",
+        ).pack(anchor="w", padx=16, pady=(0, 14))
+
+        botones = ctk.CTkFrame(c4, fg_color="transparent")
+        botones.pack(anchor="w", padx=16, pady=(0, 18))
+        ctk.CTkButton(
+            botones,
+            text="Cargar Oficios/Solicitudes (PDF)",
+            height=32,
+            fg_color=COLOR_VERDE,
+            hover_color=COLOR_VERDE_HOVER,
+            command=self.select_doc_files,
+        ).pack(side="left")
+        self.doc_path_label = ctk.CTkLabel(botones, text="0 seleccionados", text_color=COLOR_TEXTO)
+        self.doc_path_label.pack(side="left", padx=(12, 28))
+        ctk.CTkButton(
+            botones,
+            text="Cargar Planos (PDF)",
+            height=32,
+            fg_color=COLOR_VERDE,
+            hover_color=COLOR_VERDE_HOVER,
+            command=self.select_plano_files,
+        ).pack(side="left")
+        self.plano_path_label = ctk.CTkLabel(botones, text="0 seleccionados", text_color=COLOR_TEXTO)
+        self.plano_path_label.pack(side="left", padx=(12, 0))
+
+        # ---- Botón principal
+        self.process_button = ctk.CTkButton(
+            main,
+            text="EMITIR EXPEDIENTE DIGITAL",
+            height=50,
+            font=("Segoe UI", 14, "bold"),
+            fg_color=COLOR_AZUL,
+            hover_color=COLOR_AZUL_HOVER,
+            command=self.procesar,
+        )
+        self.process_button.pack(fill="x", pady=(6, 0))
+
+    # ------------------------------------------------------- Preferencias
+    def load_last_user(self):
+        """Carga el usuario desde el JSON, o devuelve el usuario del sistema si falla."""
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data.get("usuario", getpass.getuser())
+            except Exception:
+                return getpass.getuser()
+        return getpass.getuser()
+
+    def save_current_user(self, usuario):
+        """Guarda el usuario actual en el JSON."""
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump({"usuario": usuario}, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"No se pudo guardar preferencia de usuario: {e}")
+
+    # ------------------------------------------------------------ Eventos
+    def _hacer_combo_clicable(self, combo):
+        """Hace que un clic en cualquier parte del combo (no solo la flecha) abra el menú."""
+        def abrir(event=None):
+            if str(combo.cget("state")) != "disabled":
+                combo._open_dropdown_menu()
+            return "break"
+
+        for w in (combo, getattr(combo, "_entry", None), getattr(combo, "_canvas", None)):
+            if w is not None:
+                w.bind("<Button-1>", abrir)
+                try:
+                    w.configure(cursor="hand2")
+                except Exception:
+                    pass
+
+    def update_tramite_options(self, choice=None):
+        categoria = self.cat_combo.get()
+        self.tra_combo.configure(values=TRAMITES_HIERARCHY.get(categoria, []))
+        self.tra_combo.set(PLACEHOLDER_TRA)
+
+    def select_base_folder(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.base_archive_path = Path(path)
+            texto = path if len(path) <= 60 else "…" + path[-59:]
+            self.base_path_label.configure(text=texto, text_color=COLOR_VERDE_HOVER)
+            # Si quedaron filas pendientes de una vez anterior (Excel estaba
+            # abierto), intenta escribirlas ahora, en silencio.
+            try:
+                registrar_en_bitacora(self.base_archive_path)
+            except Exception:
+                pass
+
+    def select_doc_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Seleccionar OFICIOS",
+            filetypes=[("Documentos", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff"), ("Todos los archivos", "*.*")],
+        )
+        if paths:
+            self.doc_paths = [Path(p) for p in paths]
+            self.doc_path_label.configure(text=f"{len(self.doc_paths)} seleccionados")
+
+    def select_plano_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Seleccionar PLANOS",
+            filetypes=[("Documentos", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff"), ("Todos los archivos", "*.*")],
+        )
+        if paths:
+            self.plano_paths = [Path(p) for p in paths]
+            self.plano_path_label.configure(text=f"{len(self.plano_paths)} seleccionados")
+
+    def mostrar_lista_archivos(self):
+        """Botón '?': muestra los 'Nombre Archivo Final' (columna 10) del Excel maestro."""
+        if not self.base_archive_path:
+            messagebox.showwarning(
+                "Carpeta raíz",
+                "Primero seleccione la Carpeta Raíz (Servidor) donde está el archivo MAESTRO_DIGITALIZACION_DOM.xlsx.",
+            )
+            return
+        excel_path = self.base_archive_path / "MAESTRO_DIGITALIZACION_DOM.xlsx"
+        if not excel_path.exists():
+            messagebox.showinfo(
+                "Sin registros",
+                "Todavía no existe el archivo MAESTRO_DIGITALIZACION_DOM.xlsx en la carpeta raíz.",
+            )
+            return
+        try:
+            nombres = leer_columna_xlsx(excel_path, HOJA_BITACORA, 10)
+        except PermissionError:
+            messagebox.showwarning(
+                "Excel en uso",
+                "No se pudo leer el Excel porque está abierto por otro usuario o programa.\n"
+                "Ciérrelo e inténtelo de nuevo.",
+            )
+            return
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo leer el Excel:\n{e}")
+            return
+
+        # La ventana de la lista tiene el mismo tamaño y posición que la ventana principal.
+        self.root.update_idletasks()
+        ancho, alto = self.root.winfo_width(), self.root.winfo_height()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+
+        ventana = ctk.CTkToplevel(self.root)
+        ventana.title("Expedientes ya digitalizados - Nombre Archivo Final")
+        ventana.geometry(f"{ancho}x{alto}+{x}+{y}")
+        ventana.configure(fg_color=COLOR_FONDO)
+        ventana.transient(self.root)
+        ventana.after(200, lambda: (ventana.lift(), ventana.focus_force()))
+
+        ctk.CTkLabel(
+            ventana,
+            text="Nombre Archivo Final",
+            font=("Segoe UI", 20, "bold"),
+            text_color=COLOR_TITULO,
+        ).pack(anchor="w", padx=20, pady=(20, 0))
+        ctk.CTkLabel(
+            ventana, text=f"{len(nombres)} registros", font=("Segoe UI", 12), text_color="#555555"
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        cuerpo = ctk.CTkFrame(ventana, fg_color=COLOR_TARJETA, corner_radius=8)
+        cuerpo.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        barra = ctk.CTkScrollbar(cuerpo)
+        barra.pack(side="right", fill="y", padx=(0, 4), pady=6)
+        lista = tk.Listbox(
+            cuerpo,
+            font=("Segoe UI", 11),
+            borderwidth=0,
+            highlightthickness=0,
+            activestyle="none",
+            background=COLOR_TARJETA,
+            foreground=COLOR_TEXTO,
+            selectbackground=COLOR_AZUL,
+            selectforeground="white",
+            yscrollcommand=barra.set,
+        )
+        lista.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=6)
+        barra.configure(command=lista.yview)
+        for n in nombres:
+            lista.insert("end", n)
+
+        ctk.CTkButton(
+            ventana,
+            text="Cerrar",
+            width=120,
+            height=32,
+            fg_color=COLOR_AZUL,
+            hover_color=COLOR_AZUL_HOVER,
+            command=ventana.destroy,
+        ).pack(pady=(0, 16))
+
+    # ------------------------------------------------------------ Proceso
+    def get_abrev(self, full_name):
+        if full_name in ABREV_MAP:
+            return ABREV_MAP[full_name]
+        return "".join(w[0].upper() for w in full_name.split() if w and w[0].isalpha())[:4]
+
+    def clean_name(self, text):
+        return "".join(c for c in text.replace(" ", "-") if c.isalnum() or c == "-").upper()
+
+    def log_to_excel(self, datos_log):
+        """Registra la fila en el Excel maestro. Si el Excel está abierto (u otro
+        error temporal lo bloquea), el expediente NO se ve afectado: la fila queda
+        guardada en una cola de pendientes junto al Excel y se reintenta sola, sin
+        interrumpir ni requerir nada del usuario más que avisarle."""
+        try:
+            ok, n_pendientes = registrar_en_bitacora(self.base_archive_path, datos_log)
+        except Exception as e:
+            messagebox.showwarning(
+                "Advertencia Excel",
+                f"Se guardó el expediente, pero falló el Excel.\nError: {e}\n\n"
+                "Se reintentará automáticamente más adelante.",
+            )
+            return False
+
+        if not ok:
+            messagebox.showinfo(
+                "Expediente registrado",
+                "El expediente se generó correctamente.\n\n"
+                "El Excel MAESTRO_DIGITALIZACION_DOM.xlsx está abierto (o bloqueado) en este "
+                f"momento, así que el registro en la bitácora quedó pendiente "
+                f"({n_pendientes} fila(s) en espera). Se guardará solo, automáticamente, la "
+                "próxima vez que se emita un expediente o se seleccione la carpeta raíz — no "
+                "hace falta hacer nada.",
+            )
+        return ok
+
+    def procesar(self):
+        categoria = self.cat_combo.get()
+        tramite = self.tra_combo.get()
+        if not all([
+            self.base_archive_path,
+            self.rol_entry.get().strip(),
+            categoria in TRAMITES_HIERARCHY,
+            tramite in TRAMITES_HIERARCHY.get(categoria, []),
+        ]):
+            messagebox.showerror("Error", "Faltan datos obligatorios.")
+            return
+
+        self.process_button.configure(state="disabled", text="PROCESANDO...")
+        self.root.update_idletasks()
+
+        try:
+            usuario_actual = self.user_entry.get().strip()
+            if not usuario_actual:
+                usuario_actual = getpass.getuser()
+            self.save_current_user(usuario_actual)
+
+            rol = self.clean_name(self.rol_entry.get())
+            cat = self.clean_name(categoria)
+            tra = self.clean_name(tramite)
+            exp_n = self.exp_num_entry.get().strip()
+            exp_a = self.exp_ano_entry.get().strip()
+            direccion = self.direccion_entry.get().strip().upper()
+
+            ruta_final = (
+                self.base_archive_path
+                / CATEGORIAS_ROL[self.rol_tipo_var.get()]
+                / rol
+                / cat
+                / tra
+            )
+            ruta_final.mkdir(parents=True, exist_ok=True)
+
+            # Formato: SIGLA_NºEXPEDIENTE_ROL_AÑO_DIRECCION
+            # Ej.: ON_16122_123-45_2026_AV-LAS-CRUCES-123.pdf
+            abrev = self.get_abrev(tramite)
+            partes_nombre = [
+                abrev,
+                self.clean_name(exp_n),
+                rol,
+                self.clean_name(exp_a),
+                self.clean_name(direccion),
+            ]
+            nombre_base = "_".join(p for p in partes_nombre if p)
+            dest_pdf = ruta_final / f"{nombre_base}.pdf"
+
+            cont = 1
+            while dest_pdf.exists():
+                dest_pdf = ruta_final / f"{nombre_base}_v{cont}.pdf"
+                cont += 1
+
+            # Une los PDF en un solo archivo (primero OFICIOS, luego PLANOS).
+            # Las imágenes (jpg/png/tif) no se incorporan al PDF: se copian aparte.
+            todos = self.doc_paths + self.plano_paths
+            pdfs = [p for p in todos if p.suffix.lower() == ".pdf"]
+            sueltos = [p for p in todos if p.suffix.lower() != ".pdf"]
+            pdf_unido = False
+            aviso_union = None
+
+            if pdfs:
+                try:
+                    unir_pdfs(pdfs, dest_pdf)
+                    pdf_unido = True
+                except Exception as e:
+                    # No se pudo unir (p. ej. PDF con contraseña): se copian los
+                    # originales tal cual y se avisa al usuario.
+                    aviso_union = str(e)
+                    sueltos = todos
+
+            for i, origen in enumerate(sueltos):
+                tag = "DOC" if origen in self.doc_paths else "PLANO"
+                shutil.copy(
+                    str(origen),
+                    str(ruta_final / f"{dest_pdf.stem}_{tag}_{i + 1}{origen.suffix}"),
+                )
+
+            nombre_log = dest_pdf.name if pdf_unido else f"{nombre_base} (sin PDF unido)"
+
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            datos_fila = [
+                timestamp,
+                usuario_actual,
+                self.rol_tipo_var.get(),
+                rol,
+                direccion,
+                exp_n,
+                exp_a,
+                categoria,
+                tramite,
+                nombre_log,
+            ]
+
+            self.log_to_excel(datos_fila)
+
+            if aviso_union:
+                messagebox.showwarning(
+                    "Expediente generado SIN unir los PDF",
+                    f"No se pudieron unir los PDF:\n{aviso_union}\n\n"
+                    f"Se copiaron los archivos originales por separado en:\n{ruta_final}",
+                )
+            else:
+                messagebox.showinfo("Éxito", f"Expediente generado.\nUbicación: {ruta_final}")
+
+            self.rol_entry.delete(0, "end")
+            self.direccion_entry.delete(0, "end")
+            self.exp_num_entry.delete(0, "end")
+            self.doc_paths = []
+            self.plano_paths = []
+            self.doc_path_label.configure(text="0 seleccionados")
+            self.plano_path_label.configure(text="0 seleccionados")
+
+        except Exception as e:
+            messagebox.showerror("Error Critico", f"Falló el proceso:\n{e}")
+        finally:
+            self.process_button.configure(state="normal", text="EMITIR EXPEDIENTE DIGITAL")
+
+
+if __name__ == "__main__":
+    ctk.set_appearance_mode("light")
+    ctk.set_default_color_theme("blue")
+    root = ctk.CTk()
+    app = App(root)
+    root.mainloop()

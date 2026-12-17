@@ -1,0 +1,56 @@
+========================================================================
+DOM DIGITALIZADOR - I. MUNICIPALIDAD DE EL TABO
+Dirección de Obras Municipales
+Guía Rápida para Abrir en Computadores de la Oficina (Sin Advertencias)
+========================================================================
+
+¿POR QUÉ WINDOWS MUESTRA "APLICACIÓN DESCONOCIDA / SMARTSCREEN"?
+Cuando un archivo .exe se descarga de internet o se pasa por correo/pendrive,
+Windows le añade una etiqueta llamada "Mark of the Web" (Zone.Identifier). Si
+el .exe no fue firmado con un certificado comercial de pago de miles de dólares,
+Microsoft SmartScreen muestra la advertencia azul/roja.
+
+------------------------------------------------------------------------
+OPCIÓN 1 (RECOMENDADA - 100% LIBRE DE ADVERTENCIAS):
+APP DE ESCRITORIO WEB (PWA)
+------------------------------------------------------------------------
+1. Abre el enlace en Microsoft Edge o Google Chrome:
+   https://ais-pre-b5qw33vbiapsfix6btlzjg-348601264637.us-east1.run.app
+2. Haz clic en "Instalar App en el PC" (botón verde en la cabecera) o en el
+   icono de pantallita con '+' en la barra de direcciones de Edge/Chrome.
+3. Se creará de inmediato el acceso directo en tu Escritorio y Menú Inicio
+   con el Escudo de El Tabo, funcionando como un programa nativo de Windows.
+   ¡CERO mensajes de SmartScreen y no requiere permisos de administrador!
+
+------------------------------------------------------------------------
+OPCIÓN 2: EJECUTAR DIRECTO CON EL LANZADOR .BAT O .VBS
+------------------------------------------------------------------------
+Si tienes Python en tu equipo:
+- Haz doble clic en "Iniciar_DOM_Digitalizador.bat" o "Iniciar_DOM_Digitalizador.vbs".
+- Al ser un script batch, Windows NO lo bloquea con SmartScreen.
+- Para crear un icono en tu Escritorio con el escudo, haz doble clic en
+  "Crear_Acceso_Directo_Escritorio.bat".
+
+------------------------------------------------------------------------
+OPCIÓN 3: SI DESCARGAS UN .EXE Y APARECE "WINDOWS PROTEGIÓ SU PC"
+------------------------------------------------------------------------
+Si tienes un archivo .exe y Windows lo bloquea:
+Método A:
+1. Haz clic derecho sobre el archivo .exe.
+2. Selecciona "Propiedades".
+3. En la pestaña "General" abajo, marca la casilla "Desbloquear" (Unblock).
+4. Haz clic en "Aceptar". ¡Nunca más volverá a mostrar la advertencia!
+
+Método B:
+- Haz doble clic en "Desbloquear_SmartScreen.bat" en esta misma carpeta.
+  Ejecutará un comando oficial de PowerShell (Unblock-File) que quitará
+  la marca de internet a todos los archivos de inmediato.
+
+------------------------------------------------------------------------
+OPCIÓN 4: COMPILAR TU PROPIO .EXE EN 1 CLIC
+------------------------------------------------------------------------
+Si deseas crear el archivo .exe tú mismo en cualquier computador con Python:
+1. Haz doble clic en "Compilar_EXE.bat".
+2. Creará automáticamente la carpeta dist\DOM_Digitalizador\DOM_Digitalizador.exe
+   con el icono oficial y sin alertas.
+========================================================================

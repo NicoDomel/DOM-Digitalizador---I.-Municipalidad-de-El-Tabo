@@ -1,0 +1,6 @@
+{
+  "name": "DOM Digitalizador - I. Municipalidad de El Tabo",
+  "description": "Plataforma de digitalización y gestión de expedientes de la Dirección de Obras Municipales de El Tabo, con nomenclatura estandarizada, bitácora Excel y visualizador del código Python actualizado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

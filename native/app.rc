@@ -1,0 +1,36 @@
+1 ICON "public/escudo_el_tabo.ico"
+100 RCDATA "public/DOM_Digitalizador_Paquete_Oficina.zip"
+101 RCDATA "public/dom_digitalizador.py"
+102 RCDATA "public/Iniciar_DOM_Digitalizador.bat"
+103 RCDATA "public/Iniciar_DOM_Digitalizador.vbs"
+104 RCDATA "public/assets/aistudio/escudo_el_tabo.png"
+105 RCDATA "public/escudo_el_tabo.ico"
+106 RCDATA "public/Desbloquear_SmartScreen.bat"
+107 RCDATA "public/Crear_Acceso_Directo_Escritorio.bat"
+108 RCDATA "public/LEEME_OFICINA.txt"
+
+1 VERSIONINFO
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904b0"
+    {
+      VALUE "CompanyName", "Ilustre Municipalidad de El Tabo"
+      VALUE "FileDescription", "DOM Digitalizador - Direccion de Obras Municipales"
+      VALUE "FileVersion", "2.1.0"
+      VALUE "InternalName", "DOM_Digitalizador"
+      VALUE "LegalCopyright", "I. Municipalidad de El Tabo"
+      VALUE "OriginalFilename", "DOM_Digitalizador.exe"
+      VALUE "ProductName", "DOM Digitalizador"
+      VALUE "ProductVersion", "2.1.0"
+    }
+  }
+  BLOCK "VarFileInfo"
+  {
+    VALUE "Translation", 0x0409, 0x04B0
+  }
+}
