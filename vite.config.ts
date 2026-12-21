@@ -1,20 +1,8 @@
-import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
-import path from 'path';
-import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
-
-export default defineConfig(() => {
-  return {
-    plugins: [
-      react(),
-      tailwindcss(),
-      VitePWA({
+ VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
           'favicon.png',
           'apple-touch-icon.png',
-          'assets/aistudio/Escudo_de_Armas_de_El_Tabo_00a1897e.svg',
         ],
         manifest: {
           id: '/',
@@ -96,24 +84,3 @@ export default defineConfig(() => {
           ],
         },
       }),
-    ],
-    resolve: {
-      alias: {
-        '@': path.resolve(import.meta.dirname, '.'),
-      },
-    },
-    preview: {
-      port: Number(process.env.PORT) || 3000,
-      host: '0.0.0.0',
-      allowedHosts: true as const,
-    },
-    server: {
-      allowedHosts: true as const,
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
-    },
-  };
-});
